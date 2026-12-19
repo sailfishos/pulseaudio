@@ -24,6 +24,7 @@
 #endif
 
 #include <errno.h>
+#include <string.h>
 
 #include <arpa/inet.h>
 
@@ -122,6 +123,9 @@ struct userdata {
     pa_bluetooth_device *device;
     pa_bluetooth_transport *transport;
     bool transport_acquired;
+    /* SFOS: switch back to a2dp_sink when the remote reopens A2DP after a failure */
+    bool a2dp_reselect;
+    unsigned a2dp_reselect_count;
     bool stream_setup_done;
 
     pa_card *card;
@@ -1313,7 +1317,9 @@ static int add_sink(struct userdata *u) {
                     pa_assert_not_reached();
                 break;
             case PA_BLUETOOTH_PROFILE_A2DP_SINK:
-                /* Profile switch should have failed */
+                /* SFOS: transport not started yet, see setup_transport() */
+                data.suspend_cause = PA_SUSPEND_IDLE;
+                break;
             case PA_BLUETOOTH_PROFILE_A2DP_SOURCE:
             case PA_BLUETOOTH_PROFILE_OFF:
                 pa_assert_not_reached();
@@ -1410,6 +1416,13 @@ static int setup_transport(struct userdata *u) {
 
     if (u->profile == PA_BLUETOOTH_PROFILE_A2DP_SOURCE || u->profile == PA_BLUETOOTH_PROFILE_HFP_AG || u->profile == PA_BLUETOOTH_PROFILE_HSP_AG)
         transport_acquire(u, true); /* In case of error, the sink/sources will be created suspended */
+    else if (u->profile == PA_BLUETOOTH_PROFILE_A2DP_SINK)
+        /* SFOS: do not start the stream when the profile is selected. Some
+         * car kits reject an AVDTP START right after the connection, which
+         * made the profile switch fail and left the card off. The sink is
+         * created suspended (idle) and the stream is started when audio
+         * is played. */
+        transport_acquire(u, true);
     else {
         int transport_error;
 
@@ -1791,7 +1804,14 @@ static int start_thread(struct userdata *u) {
 
         pa_sink_put(u->sink);
 
-        if (u->sink->set_volume)
+        /* With the droid backend the sink volume does not follow the peer's
+         * AVRCP absolute volume (stays 100%).  When the A2DP sink is re-created
+         * on a transport that already knows the peer volume (e.g. back from a
+         * HFP call), pushing the sink volume would send 127/127 to the headset
+         * and lose the volume the user set on it: keep the peer's volume. */
+        if (u->sink->set_volume &&
+            !(u->profile == PA_BLUETOOTH_PROFILE_A2DP_SINK && pa_bluetooth_droid_backend(u->discovery) &&
+              u->transport && u->transport->sink_volume != PA_VOLUME_INVALID))
             u->sink->set_volume(u->sink);
     }
 
@@ -2213,10 +2233,21 @@ static int set_profile_cb(pa_card *c, pa_card_profile *new_profile) {
         if (start_thread(u) < 0)
             goto off;
 
+    if (u->profile == PA_BLUETOOTH_PROFILE_A2DP_SINK)
+        u->a2dp_reselect = false;
+
     return 0;
 
 off:
     stop_thread(u);
+
+    if (*p == PA_BLUETOOTH_PROFILE_A2DP_SINK)
+        u->a2dp_reselect = true;
+
+    /* SFOS: the card may already be "off" (initial profile), then
+     * pa_card_set_profile() does not call us back and u->profile would
+     * stay on the failed profile without a transport. */
+    u->profile = PA_BLUETOOTH_PROFILE_OFF;
 
     pa_assert_se(pa_card_set_profile(u->card, pa_hashmap_get(u->card->profiles, "off"), false) >= 0);
 
@@ -2361,7 +2392,13 @@ static void handle_transport_state_change(struct userdata *u, struct pa_bluetoot
 
     pa_assert(u);
     pa_assert(t);
-    pa_assert_se(cp = pa_hashmap_get(u->card->profiles, pa_bluetooth_profile_to_string(t->profile)));
+    /* SFOS: the card can be created without profiles when PulseAudio
+     * starts while the device is already connected (see add_card()). */
+    if (!(cp = pa_hashmap_get(u->card->profiles, pa_bluetooth_profile_to_string(t->profile)))) {
+        pa_log_warn("Card %s has no profile %s, ignoring transport state change",
+                    u->card->name, pa_bluetooth_profile_to_string(t->profile));
+        return;
+    }
 
     oldavail = cp->available;
     /*
@@ -2378,8 +2415,8 @@ static void handle_transport_state_change(struct userdata *u, struct pa_bluetoot
     pa_device_port_set_available(port, get_port_availability(u, PA_DIRECTION_INPUT));
 
     /* Acquire or release transport as needed */
-    acquire = (t->state == PA_BLUETOOTH_TRANSPORT_STATE_PLAYING && u->profile == t->profile);
-    release = (oldavail != PA_AVAILABLE_NO && t->state != PA_BLUETOOTH_TRANSPORT_STATE_PLAYING && u->profile == t->profile);
+    acquire = (t->state == PA_BLUETOOTH_TRANSPORT_STATE_PLAYING && u->profile == t->profile && u->transport);
+    release = (oldavail != PA_AVAILABLE_NO && t->state != PA_BLUETOOTH_TRANSPORT_STATE_PLAYING && u->profile == t->profile && u->transport);
 
     if (acquire && transport_acquire(u, true) >= 0) {
         if (u->source) {
@@ -2472,6 +2509,12 @@ static pa_hook_result_t transport_state_changed_cb(pa_bluetooth_discovery *y, pa
     pa_assert(t);
     pa_assert(u);
 
+    /* SFOS: the A2DP stream of the active profile was closed (e.g. a car kit
+     * rejected the stream start): switch back when the remote reopens it. */
+    if (t == u->transport && t->state <= PA_BLUETOOTH_TRANSPORT_STATE_DISCONNECTED &&
+        u->profile == PA_BLUETOOTH_PROFILE_A2DP_SINK)
+        u->a2dp_reselect = true;
+
     if (t == u->transport && t->state <= PA_BLUETOOTH_TRANSPORT_STATE_DISCONNECTED)
         pa_assert_se(pa_card_set_profile(u->card, pa_hashmap_get(u->card->profiles, "off"), false) >= 0);
 
@@ -2485,6 +2528,26 @@ static pa_hook_result_t transport_state_changed_cb(pa_bluetooth_discovery *y, pa
 
             pa_log_debug("set card profile to %s", pa_bluetooth_profile_to_string(t->profile));
             pa_card_set_profile(u->card, pa_hashmap_get(u->card->profiles, pa_bluetooth_profile_to_string(t->profile)), false);
+        }
+    }
+
+    /* SFOS: a transport without a "/sepN" element in its path was configured
+     * by the remote device (a headset switched on again, a car kit that
+     * closes the stream set up by the phone and opens its own one). The
+     * routing policy does not react to it, so select the profile here. */
+    if (t->device == u->device &&
+        (u->a2dp_reselect || (t->path && !strstr(t->path, "/sep"))) &&
+        t->profile == PA_BLUETOOTH_PROFILE_A2DP_SINK &&
+        t->state == PA_BLUETOOTH_TRANSPORT_STATE_IDLE &&
+        !u->transport && u->profile == PA_BLUETOOTH_PROFILE_OFF) {
+        pa_card_profile *cp = pa_hashmap_get(u->card->profiles, "a2dp_sink");
+
+        u->a2dp_reselect = false;
+        if (cp && u->a2dp_reselect_count < 3) {
+            u->a2dp_reselect_count++;
+            pa_log_warn("A2DP transport %s opened by the remote device, switching card %s to a2dp_sink (%u/3)",
+                        t->path, u->card->name, u->a2dp_reselect_count);
+            pa_card_set_profile(u->card, cp, false);
         }
     }
 
