@@ -1529,6 +1529,46 @@ static pa_bluetooth_adapter* adapter_create(pa_bluetooth_discovery *y, const cha
     return a;
 }
 
+/* Tell BlueZ to forget our endpoints. Without this they stay registered, with their service
+ * records, until the D-Bus connection goes away, i.e. until the daemon exits: the module could
+ * not be loaded again (RegisterApplication: Already Exists) and a remote device could still pick
+ * an endpoint that no longer exists here. */
+static void adapter_unregister_endpoints(pa_bluetooth_adapter *a) {
+    static const char *const legacy[] = { A2DP_SINK_ENDPOINT "/sbc", A2DP_SOURCE_ENDPOINT "/sbc" };
+    const char *path;
+    DBusMessage *m, *r;
+    DBusError error;
+    unsigned i;
+
+    if (!a->application_registered && !a->legacy_endpoints_registered)
+        return;
+
+    for (i = 0; i < (a->application_registered ? 1 : PA_ELEMENTSOF(legacy)); i++) {
+        if (a->application_registered) {
+            path = A2DP_OBJECT_MANAGER_PATH;
+            pa_log_debug("Unregistering media application from adapter %s", a->path);
+            pa_assert_se(m = dbus_message_new_method_call(BLUEZ_SERVICE, a->path, BLUEZ_MEDIA_INTERFACE, "UnregisterApplication"));
+        } else {
+            path = legacy[i];
+            pa_log_debug("Unregistering %s from adapter %s", path, a->path);
+            pa_assert_se(m = dbus_message_new_method_call(BLUEZ_SERVICE, a->path, BLUEZ_MEDIA_INTERFACE, "UnregisterEndpoint"));
+        }
+        pa_assert_se(dbus_message_append_args(m, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID));
+
+        dbus_error_init(&error);
+        if (!(r = dbus_connection_send_with_reply_and_block(pa_dbus_connection_get(a->discovery->connection), m, -1, &error))) {
+            pa_log_info("%s(%s) on adapter %s failed: %s: %s", dbus_message_get_member(m), path, a->path, error.name, error.message);
+            dbus_error_free(&error);
+        } else
+            dbus_message_unref(r);
+
+        dbus_message_unref(m);
+    }
+
+    a->application_registered = false;
+    a->legacy_endpoints_registered = false;
+}
+
 static void adapter_free(pa_bluetooth_adapter *a) {
     pa_bluetooth_device *d;
     void *state;
@@ -1537,6 +1577,7 @@ static void adapter_free(pa_bluetooth_adapter *a) {
     pa_assert(a->discovery);
 
     adapter_deregister_battery_provider(a);
+    adapter_unregister_endpoints(a);
 
     PA_HASHMAP_FOREACH(d, a->discovery->devices, state)
         if (d->adapter == a)
@@ -1868,6 +1909,8 @@ finish:
         const pa_a2dp_endpoint_conf *endpoint_conf;
         endpoint_conf = pa_bluetooth_get_a2dp_endpoint_conf("sbc");
         pa_assert(endpoint_conf);
+        if ((a = pa_hashmap_get(y->adapters, path)))
+            a->legacy_endpoints_registered = true;
         register_legacy_sbc_endpoint(y, endpoint_conf, path, A2DP_SINK_ENDPOINT "/sbc",
                 PA_BLUETOOTH_UUID_A2DP_SINK);
         register_legacy_sbc_endpoint(y, endpoint_conf, path, A2DP_SOURCE_ENDPOINT "/sbc",

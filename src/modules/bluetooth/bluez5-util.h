@@ -178,6 +178,7 @@ struct pa_bluetooth_adapter {
 
     bool valid;
     bool application_registered;
+    bool legacy_endpoints_registered;
     bool battery_provider_registered;
 };
 

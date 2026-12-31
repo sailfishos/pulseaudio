@@ -99,8 +99,9 @@ static pa_hook_result_t device_connection_changed_cb(pa_bluetooth_discovery *y, 
 
         if (m)
             /* No need to duplicate the path here since the device object will
-             * exist for the whole hashmap entry lifespan */
-            pa_hashmap_put(u->loaded_device_paths, d->path, d->path);
+             * exist for the whole hashmap entry lifespan. The value is the
+             * module's index + 1, for pa__done to unload it. */
+            pa_hashmap_put(u->loaded_device_paths, d->path, PA_UINT32_TO_PTR(m->index + 1));
         else
             pa_log_warn("Failed to load module for device %s", d->path);
 
@@ -219,8 +220,17 @@ void pa__done(pa_module *m) {
     if (u->device_connection_changed_slot)
         pa_hook_slot_free(u->device_connection_changed_slot);
 
-    if (u->loaded_device_paths)
+    if (u->loaded_device_paths) {
+        /* The device modules hold a reference to the discovery: unloaded here, so
+         * that the discovery is torn down with this module and lets go of its
+         * endpoints. Otherwise a module loaded anew asserts on the object path
+         * the old discovery still holds. A device module that unloaded itself
+         * already is skipped. */
+        void *v;
+        while ((v = pa_hashmap_steal_first(u->loaded_device_paths)))
+            pa_module_unload_by_index(u->module->core, PA_PTR_TO_UINT32(v) - 1, true);
         pa_hashmap_free(u->loaded_device_paths);
+    }
 
     if (u->discovery)
         pa_bluetooth_discovery_unref(u->discovery);
