@@ -1868,10 +1868,10 @@ finish:
         const pa_a2dp_endpoint_conf *endpoint_conf;
         endpoint_conf = pa_bluetooth_get_a2dp_endpoint_conf("sbc");
         pa_assert(endpoint_conf);
-        register_legacy_sbc_endpoint(y, endpoint_conf, path, A2DP_SINK_ENDPOINT "/sbc",
-                PA_BLUETOOTH_UUID_A2DP_SINK);
         register_legacy_sbc_endpoint(y, endpoint_conf, path, A2DP_SOURCE_ENDPOINT "/sbc",
                 PA_BLUETOOTH_UUID_A2DP_SOURCE);
+        register_legacy_sbc_endpoint(y, endpoint_conf, path, A2DP_SINK_ENDPOINT "/sbc",
+                PA_BLUETOOTH_UUID_A2DP_SINK);
         pa_log_warn("Only SBC codec is available for A2DP profiles");
     }
 
@@ -2808,6 +2808,28 @@ static void append_a2dp_object(DBusMessageIter *iter, const char *endpoint, cons
     dbus_message_iter_close_container(iter, &object);
 }
 
+static void append_a2dp_endpoints(DBusMessageIter *array, bool is_source) {
+    const char *path = is_source ? A2DP_SOURCE_ENDPOINT : A2DP_SINK_ENDPOINT;
+    const char *uuid = is_source ? PA_BLUETOOTH_UUID_A2DP_SOURCE : PA_BLUETOOTH_UUID_A2DP_SINK;
+    unsigned int i;
+
+    for (i = 0; i < pa_bluetooth_a2dp_endpoint_conf_count(); i++) {
+        const pa_a2dp_endpoint_conf *endpoint_conf = pa_bluetooth_a2dp_endpoint_conf_iter(i);
+        uint8_t capabilities[MAX_A2DP_CAPS_SIZE];
+        uint8_t capabilities_size;
+        char *endpoint;
+
+        if (!endpoint_conf->can_be_supported(is_source))
+            continue;
+
+        capabilities_size = endpoint_conf->fill_capabilities(capabilities);
+        pa_assert(capabilities_size != 0);
+        endpoint = pa_sprintf_malloc("%s/%s", path, endpoint_conf->bt_codec.name);
+        append_a2dp_object(array, endpoint, uuid, endpoint_conf->id.codec_id, capabilities, capabilities_size);
+        pa_xfree(endpoint);
+    }
+}
+
 static DBusHandlerResult object_manager_handler(DBusConnection *c, DBusMessage *m, void *userdata) {
     struct pa_bluetooth_discovery *y = userdata;
     DBusMessage *r;
@@ -2828,7 +2850,6 @@ static DBusHandlerResult object_manager_handler(DBusConnection *c, DBusMessage *
         pa_assert_se(dbus_message_append_args(r, DBUS_TYPE_STRING, &xml, DBUS_TYPE_INVALID));
     } else if (dbus_message_is_method_call(m, DBUS_INTERFACE_OBJECT_MANAGER, "GetManagedObjects")) {
         DBusMessageIter iter, array;
-        int i;
 
         pa_assert_se(r = dbus_message_new_method_return(m));
 
@@ -2848,35 +2869,9 @@ static DBusHandlerResult object_manager_handler(DBusConnection *c, DBusMessage *
                                          DBUS_DICT_ENTRY_END_CHAR_AS_STRING,
                                          &array);
 
-        for (i = 0; i < pa_bluetooth_a2dp_endpoint_conf_count(); i++) {
-            const pa_a2dp_endpoint_conf *endpoint_conf;
-            uint8_t capabilities[MAX_A2DP_CAPS_SIZE];
-            uint8_t capabilities_size;
-            uint8_t codec_id;
-            char *endpoint;
-
-            endpoint_conf = pa_bluetooth_a2dp_endpoint_conf_iter(i);
-
-            codec_id = endpoint_conf->id.codec_id;
-
-            if (endpoint_conf->can_be_supported(false)) {
-                capabilities_size = endpoint_conf->fill_capabilities(capabilities);
-                pa_assert(capabilities_size != 0);
-                endpoint = pa_sprintf_malloc("%s/%s", A2DP_SINK_ENDPOINT, endpoint_conf->bt_codec.name);
-                append_a2dp_object(&array, endpoint, PA_BLUETOOTH_UUID_A2DP_SINK, codec_id,
-                        capabilities, capabilities_size);
-                pa_xfree(endpoint);
-            }
-
-            if (endpoint_conf->can_be_supported(true)) {
-                capabilities_size = endpoint_conf->fill_capabilities(capabilities);
-                pa_assert(capabilities_size != 0);
-                endpoint = pa_sprintf_malloc("%s/%s", A2DP_SOURCE_ENDPOINT, endpoint_conf->bt_codec.name);
-                append_a2dp_object(&array, endpoint, PA_BLUETOOTH_UUID_A2DP_SOURCE, codec_id,
-                        capabilities, capabilities_size);
-                pa_xfree(endpoint);
-            }
-        }
+        /* Prefer playback for peers that select the first compatible endpoint. */
+        append_a2dp_endpoints(&array, true);
+        append_a2dp_endpoints(&array, false);
 
         dbus_message_iter_close_container(&iter, &array);
     } else
