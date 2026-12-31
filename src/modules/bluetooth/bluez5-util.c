@@ -149,6 +149,7 @@ struct pa_bluetooth_discovery {
     bool enable_native_hsp_hs;
     bool enable_native_hfp_hf;
     bool enable_msbc;
+    bool enable_a2dp_source;
 
     bool droid_backend;
     pa_droid_volume_control *droid_volume;
@@ -1226,6 +1227,14 @@ bool pa_bluetooth_discovery_get_enable_msbc(pa_bluetooth_discovery *y)
     return y->enable_msbc;
 }
 
+bool pa_bluetooth_discovery_get_enable_a2dp_source(pa_bluetooth_discovery *y)
+{
+    pa_assert(y);
+    pa_assert(PA_REFCNT_VALUE(y) > 0);
+
+    return y->enable_a2dp_source;
+}
+
 pa_hashmap* pa_bluetooth_discovery_get_transports(pa_bluetooth_discovery *y) {
     pa_assert(y);
     pa_assert(PA_REFCNT_VALUE(y) > 0);
@@ -1868,8 +1877,9 @@ finish:
         const pa_a2dp_endpoint_conf *endpoint_conf;
         endpoint_conf = pa_bluetooth_get_a2dp_endpoint_conf("sbc");
         pa_assert(endpoint_conf);
-        register_legacy_sbc_endpoint(y, endpoint_conf, path, A2DP_SINK_ENDPOINT "/sbc",
-                PA_BLUETOOTH_UUID_A2DP_SINK);
+        if (y->enable_a2dp_source)
+            register_legacy_sbc_endpoint(y, endpoint_conf, path, A2DP_SINK_ENDPOINT "/sbc",
+                    PA_BLUETOOTH_UUID_A2DP_SINK);
         register_legacy_sbc_endpoint(y, endpoint_conf, path, A2DP_SOURCE_ENDPOINT "/sbc",
                 PA_BLUETOOTH_UUID_A2DP_SOURCE);
         pa_log_warn("Only SBC codec is available for A2DP profiles");
@@ -2859,7 +2869,7 @@ static DBusHandlerResult object_manager_handler(DBusConnection *c, DBusMessage *
 
             codec_id = endpoint_conf->id.codec_id;
 
-            if (endpoint_conf->can_be_supported(false)) {
+            if (y->enable_a2dp_source && endpoint_conf->can_be_supported(false)) {
                 capabilities_size = endpoint_conf->fill_capabilities(capabilities);
                 pa_assert(capabilities_size != 0);
                 endpoint = pa_sprintf_malloc("%s/%s", A2DP_SINK_ENDPOINT, endpoint_conf->bt_codec.name);
@@ -2904,7 +2914,7 @@ static void object_manager_done(pa_bluetooth_discovery *y) {
             A2DP_OBJECT_MANAGER_PATH);
 }
 
-pa_bluetooth_discovery* pa_bluetooth_discovery_get(pa_core *c, int headset_backend, bool enable_native_hsp_hs, bool enable_native_hfp_hf, bool enable_msbc) {
+pa_bluetooth_discovery* pa_bluetooth_discovery_get(pa_core *c, int headset_backend, bool enable_native_hsp_hs, bool enable_native_hfp_hf, bool enable_msbc, bool enable_a2dp_source) {
     pa_bluetooth_discovery *y;
     DBusError err;
     DBusConnection *conn;
@@ -2925,6 +2935,7 @@ pa_bluetooth_discovery* pa_bluetooth_discovery_get(pa_core *c, int headset_backe
     y->enable_native_hsp_hs = enable_native_hsp_hs;
     y->enable_native_hfp_hf = enable_native_hfp_hf;
     y->enable_msbc = enable_msbc;
+    y->enable_a2dp_source = enable_a2dp_source;
     y->adapters = pa_hashmap_new_full(pa_idxset_string_hash_func, pa_idxset_string_compare_func, NULL,
                                       (pa_free_cb_t) adapter_free);
     y->devices = pa_hashmap_new_full(pa_idxset_string_hash_func, pa_idxset_string_compare_func, NULL,
@@ -2981,7 +2992,7 @@ pa_bluetooth_discovery* pa_bluetooth_discovery_get(pa_core *c, int headset_backe
     count = pa_bluetooth_a2dp_endpoint_conf_count();
     for (i = 0; i < count; i++) {
         endpoint_conf = pa_bluetooth_a2dp_endpoint_conf_iter(i);
-        if (endpoint_conf->can_be_supported(false)) {
+        if (y->enable_a2dp_source && endpoint_conf->can_be_supported(false)) {
             endpoint = pa_sprintf_malloc("%s/%s", A2DP_SINK_ENDPOINT, endpoint_conf->bt_codec.name);
             endpoint_init(y, endpoint);
             pa_xfree(endpoint);
@@ -3074,7 +3085,7 @@ void pa_bluetooth_discovery_unref(pa_bluetooth_discovery *y) {
         for (i = 0; i < count; i++) {
             endpoint_conf = pa_bluetooth_a2dp_endpoint_conf_iter(i);
 
-            if (endpoint_conf->can_be_supported(false)) {
+            if (y->enable_a2dp_source && endpoint_conf->can_be_supported(false)) {
                 endpoint = pa_sprintf_malloc("%s/%s", A2DP_SINK_ENDPOINT, endpoint_conf->bt_codec.name);
                 endpoint_done(y, endpoint);
                 pa_xfree(endpoint);

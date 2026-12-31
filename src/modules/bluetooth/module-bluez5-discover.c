@@ -42,6 +42,7 @@ PA_MODULE_USAGE(
     "enable_native_hsp_hs=<boolean, enable HSP support in native backend>"
     "enable_native_hfp_hf=<boolean, enable HFP support in native backend>"
     "avrcp_absolute_volume=<synchronize volume with peer, true by default>"
+    "enable_a2dp_source=<boolean, offer the A2DP Sink role so that remote devices can play audio to this host (a2dp_source profile), default is true>"
 );
 
 static const char* const valid_modargs[] = {
@@ -52,6 +53,7 @@ static const char* const valid_modargs[] = {
     "enable_native_hsp_hs",
     "enable_native_hfp_hf",
     "avrcp_absolute_volume",
+    "enable_a2dp_source",
     NULL
 };
 
@@ -127,6 +129,7 @@ int pa__init(pa_module *m) {
     uint32_t output_rate_refresh_interval_ms;
     bool enable_native_hsp_hs;
     bool enable_native_hfp_hf;
+    bool enable_a2dp_source;
 
     pa_assert(m);
 
@@ -177,6 +180,16 @@ int pa__init(pa_module *m) {
         goto fail;
     }
 
+    /* Some headsets (e.g. Soundcore Space A40) configure the host's A2DP Sink
+     * endpoint on connect, which gives the host a source for them and no sink;
+     * audio then stays on the local speaker. Leaving the role out keeps such
+     * devices on the host's A2DP Source endpoint. */
+    enable_a2dp_source = true;
+    if (pa_modargs_get_value_boolean(ma, "enable_a2dp_source", &enable_a2dp_source) < 0) {
+        pa_log("enable_a2dp_source must be true or false");
+        goto fail;
+    }
+
     output_rate_refresh_interval_ms = DEFAULT_OUTPUT_RATE_REFRESH_INTERVAL_MS;
     if (pa_modargs_get_value_u32(ma, "output_rate_refresh_interval_ms", &output_rate_refresh_interval_ms) < 0) {
         pa_log("Invalid value for output_rate_refresh_interval parameter.");
@@ -191,7 +204,7 @@ int pa__init(pa_module *m) {
     u->output_rate_refresh_interval_ms = output_rate_refresh_interval_ms;
     u->loaded_device_paths = pa_hashmap_new(pa_idxset_string_hash_func, pa_idxset_string_compare_func);
 
-    if (!(u->discovery = pa_bluetooth_discovery_get(u->core, headset_backend, enable_native_hsp_hs, enable_native_hfp_hf, enable_msbc)))
+    if (!(u->discovery = pa_bluetooth_discovery_get(u->core, headset_backend, enable_native_hsp_hs, enable_native_hfp_hf, enable_msbc, enable_a2dp_source)))
         goto fail;
 
     u->device_connection_changed_slot =
